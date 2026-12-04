@@ -316,6 +316,109 @@ def patch_dropout() -> None:
 _DIRECTML_PATCHED = False
 
 
+def patch_masked_fill() -> None:
+    """
+    torch-directml's masked_fill kernel cannot reliably write a
+    torch.finfo(dtype).min fill value (e.g. ~-3.4e38 for float32)
+    against a bool mask on-device - it surfaces as an opaque
+    "value cannot be converted to type uint8_t without overflow",
+    which looks like a dtype-substitution gap (see
+    _DIRECTML_UNSUPPORTED_DTYPES above) but isn't: this fires even when
+    every input tensor already arrived on-device with the correct
+    dtype (e.g. HF's _prepare_4d_causal_attention_mask_with_cache_position
+    building a causal mask via torch.full(..., device=cache_position.device)
+    - a direct constructor call nam's Tensor.to patch never sees, so
+    there is no dtype-substitution point to intervene at before the
+    op itself runs).
+
+    Same shape as patch_sdpa's guarded_sdpa: try the native DirectML
+    kernel first (cheap, and correct whenever it happens to work), fall
+    back to a CPU roundtrip on RuntimeError. The fallback runs through
+    a custom autograd.Function (_MaskedFillCPUFallback below) rather
+    than a plain .detach().cpu() roundtrip - detaching would silently
+    sever the autograd graph at this op, which is invisible during the
+    forward pass itself but breaks loss.backward() for anything
+    downstream (exactly the failure this masked-fill call sits inside
+    during training: causal_mask feeds attention scores feeds the
+    loss). The Function's backward routes the incoming gradient back
+    through the masked positions (zeroed, matching masked_fill's real
+    gradient w.r.t. its input) and back onto the original device, so
+    training through a DirectML-triggered fallback works the same as
+    a call that happened to succeed natively.
+    """
+    original_masked_fill = torch.Tensor.masked_fill
+    original_masked_fill_ = torch.Tensor.masked_fill_
+
+    class _MaskedFillCPUFallback(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, self_tensor, mask, value):
+            target_device = self_tensor.device
+            self_cpu = self_tensor.detach().cpu()
+            mask_is_tensor = isinstance(mask, torch.Tensor)
+            mask_cpu = mask.detach().cpu() if mask_is_tensor else mask
+            value_cpu = value.detach().cpu() if isinstance(value, torch.Tensor) else value
+
+            result_cpu = original_masked_fill(self_cpu, mask_cpu, value_cpu)
+
+            ctx.target_device = target_device
+            ctx.mask_is_tensor = mask_is_tensor
+            if mask_is_tensor:
+                ctx.save_for_backward(mask_cpu)
+            return result_cpu.to(target_device)
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            grad_cpu = grad_output.detach().cpu()
+            if ctx.mask_is_tensor:
+                # masked_fill's gradient w.r.t. its input is the incoming
+                # gradient with the filled positions zeroed - the fill
+                # value is a constant, so no gradient flows through it.
+                (mask_cpu,) = ctx.saved_tensors
+                grad_cpu = grad_cpu.masked_fill(mask_cpu, 0.0)
+            grad_self = grad_cpu.to(ctx.target_device)
+            return grad_self, None, None
+
+    def _cpu_fallback_masked_fill(self, mask, value):
+        if torch.is_grad_enabled() and self.requires_grad:
+            return _MaskedFillCPUFallback.apply(self, mask, value)
+
+        self_cpu = self.detach().cpu()
+        mask_cpu = mask.detach().cpu() if isinstance(mask, torch.Tensor) else mask
+        value_cpu = value.detach().cpu() if isinstance(value, torch.Tensor) else value
+        result_cpu = original_masked_fill(self_cpu, mask_cpu, value_cpu)
+        return result_cpu.to(self.device)
+
+    def guarded_masked_fill(self, mask, value):
+        if self.device.type != "privateuseone":
+            return original_masked_fill(self, mask, value)
+        try:
+            return original_masked_fill(self, mask, value)
+        except RuntimeError as e:
+            logger.warning(
+                f"[nam.inference.backend.directml] native masked_fill failed on-device "
+                f"(Tensor(shape={tuple(self.shape)}, dtype={self.dtype})); falling back to a "
+                f"CPU roundtrip. Original error: {e}"
+            )
+            return _cpu_fallback_masked_fill(self, mask, value)
+
+    def guarded_masked_fill_(self, mask, value):
+        if self.device.type != "privateuseone":
+            return original_masked_fill_(self, mask, value)
+        try:
+            return original_masked_fill_(self, mask, value)
+        except RuntimeError as e:
+            logger.warning(
+                f"[nam.inference.backend.directml] native masked_fill_ failed on-device "
+                f"(Tensor(shape={tuple(self.shape)}, dtype={self.dtype})); falling back to a "
+                f"CPU roundtrip. Original error: {e}"
+            )
+            fallback_result = _cpu_fallback_masked_fill(self, mask, value)
+            return self.copy_(fallback_result)
+
+    torch.Tensor.masked_fill = guarded_masked_fill
+    torch.Tensor.masked_fill_ = guarded_masked_fill_
+
+
 def _patch_directml_gaps() -> None:
     global _DIRECTML_PATCHED
     if _DIRECTML_PATCHED:
@@ -330,14 +433,68 @@ def _patch_directml_gaps() -> None:
     patch_tensor_arithmetic()
     patch_sdpa()
     patch_dropout()
+    patch_masked_fill()
 
 
 def _patch_pin_memory() -> None:
+    """
+    Guards BOTH directions: a tensor already living on the DirectML
+    device (self.device.type == "privateuseone") never needs pinning,
+    which is the case this originally covered. But DataLoader's own
+    pin_memory worker thread calls tensor.pin_memory(device) on a
+    freshly-collated CPU batch tensor, passing self._pin_memory_device
+    (torch.utils.data._utils.pin_memory.pin_memory's device argument)
+    explicitly - and once _pin_memory_device is a CUDA-shaped device
+    (this project's args.device, a real torch.device("cuda", 0) object
+    that patch_cuda_set_device's docstring already notes is harmless
+    as data everywhere .to() substitutes it, but pin_memory's C++
+    dispatch keys on the device ARGUMENT, not self, and looks for a
+    literal CUDA _pin_memory kernel that doesn't exist on a CUDA-less
+    build - raising NotImplementedError: Could not run 'aten::_pin_memory'
+    with arguments from the 'CUDA' backend.
+
+    So the target device passed as an argument needs the same
+    "CUDA-shaped but not really" substitution check patch_tensor_to
+    already applies elsewhere, not just self's own device.
+    """
     original_pin_memory = torch.Tensor.pin_memory
+
+    def _requested_pin_device(args: tuple, kwargs: dict):
+        if args:
+            return args[0]
+        return kwargs.get("device")
+
+    def _wants_default_cuda_device(target_device) -> bool:
+        """
+        torch.utils.data._utils.pin_memory.pin_memory(data, device) is
+        called by DataLoader with self._pin_memory_device, which
+        DEFAULTS TO "" (empty string), not "cuda" - DataLoader's own
+        convention for "no device given, use whatever the current
+        accelerator is". torch.Tensor.pin_memory's C++ implementation
+        then resolves that missing/empty device to CUDA specifically
+        (see torch docs: "the current accelerator" - which on a build
+        with no other accelerator registered as default just means
+        CUDA), so an empty string or None here is CUDA-shaped in
+        effect even though _is_cuda_request("")/(None) both correctly
+        return False (torch.device("") raises, and None is an explicit
+        "no request" elsewhere in this file, like patch_tensor_to's
+        target_device resolution - so _is_cuda_request can't be
+        widened to treat None/"" as a cuda request everywhere without
+        breaking that other, correct meaning).
+        """
+        return target_device is None or target_device == ""
 
     def safe_pin_memory(self, *args, **kwargs):
         if self.device.type == "privateuseone":
             return self
+
+        from ..device import CUDA_BACKEND, _is_cuda_request
+
+        target_device = _requested_pin_device(args, kwargs)
+        wants_cuda = _is_cuda_request(target_device) or _wants_default_cuda_device(target_device)
+        if wants_cuda and not CUDA_BACKEND.is_available():
+            return self
+
         return original_pin_memory(self, *args, **kwargs)
 
     torch.Tensor.pin_memory = safe_pin_memory
@@ -356,6 +513,107 @@ def _patch_missing_aten_ops() -> None:
     _cpu_fallback_wrap(torch.Tensor, "__mod__")
     _cpu_fallback_wrap(torch, "linalg", "svd")
     _cpu_fallback_wrap(torch, "linalg", "eigh")
+    _patch_untyped_storage()
+    _patch_data_ptr()
+
+
+def _patch_data_ptr() -> None:
+    """
+    torch_directml does not implement Tensor.data_ptr() at all (a
+    known, filed upstream limitation - see microsoft/DirectML#425:
+    "torch_directml does not implement data_ptr() method to access
+    the tensor data pointer"), consistent with OpaqueTensorImpl having
+    no data()/pointer arithmetic support in the first place (see
+    _patch_untyped_storage above, which covers the sibling
+    untyped_storage()/storage() calls). Calling it raises RuntimeError:
+    "Cannot access data pointer of Tensor that doesn't have storage".
+
+    transformers' own _find_disjoint (called from save_pretrained,
+    right after the untyped_storage()-based bookkeeping this module
+    already patches) calls tensor.data_ptr() directly, bypassing
+    untyped_storage() entirely, specifically to detect tied/aliased
+    weights before a safetensors save - its own docstring: "safetensors
+    does not allow tensor aliasing - so we're going to remove aliases
+    before saving" - by comparing raw pointer ranges across tensors.
+
+    Same fix shape and same honest limitation as _patch_untyped_storage:
+    hand back a CPU copy's real data_ptr() rather than trying to make
+    the opaque DirectML pointer itself observable (impossible - there
+    is no pointer to observe). This does NOT restore true aliasing
+    detection between distinct DirectML tensor objects sharing
+    storage, for the same reason given there: a fresh CPU copy has its
+    own fresh address, and there is no stable identity to cache on
+    safely. A model with tied weights may still be saved with the tied
+    tensor duplicated on disk under DirectML - strictly better than
+    the unconditional crash this replaces, not a full restoration of
+    the dedup behavior CPU/CUDA tensors get for free.
+    """
+    original_data_ptr = torch.Tensor.data_ptr
+
+    def safe_data_ptr(self):
+        if self.device.type == "privateuseone":
+            return self.detach().cpu().data_ptr()
+        return original_data_ptr(self)
+
+    torch.Tensor.data_ptr = safe_data_ptr
+
+
+def _patch_untyped_storage() -> None:
+    """
+    A DirectML tensor's actual bytes live inside an OpaqueTensorImpl -
+    an opaque DirectML resource handle. Per its own upstream C++
+    definition, OpaqueTensorImpl has no strides and does not support
+    data()/pointer arithmetic at all - and torch-directml specifically
+    does not implement data_ptr() (see microsoft/DirectML#425): there
+    is no accessible identity/address for a DirectML tensor's storage
+    from Python, by any means. tensor.untyped_storage() (and the
+    legacy tensor.storage()) raise NotImplementedError against it:
+    "Cannot access storage of OpaqueTensorImpl".
+
+    HF's own save_pretrained calls this purely for bookkeeping before
+    a safetensors save - id_tensor_storage/storage_size use the
+    returned storage's identity (its data pointer) to detect when
+    multiple state_dict entries alias the same underlying buffer (e.g.
+    tied input/output embeddings), specifically so a shared tensor
+    isn't written to disk twice.
+
+    This always returns a FRESH CPU copy's storage rather than trying
+    to cache/dedupe across calls. A cache keyed on the tensor object
+    itself was considered and deliberately rejected: torch.Tensor
+    can't be used directly as a dict/WeakKeyDictionary key because its
+    overridden __eq__ raises on hash collisions ("bool value of Tensor
+    with more than one value is ambiguous" - see PyTorch's own
+    meta_utils.py, which has to wrap tensors in a dedicated
+    id()-based key class to work around exactly this). Building a
+    correct weak-keyed identity wrapper untested, against a torch
+    version we can't run here, risked trading one crash for another.
+
+    Net effect: two DISTINCT tensor objects that happen to alias the
+    same DirectML storage will not be detected as aliased (each gets
+    its own fresh CPU allocation, hence a different pointer) - that
+    aliasing information is genuinely unobservable from Python for a
+    DirectML tensor regardless of caching, since there is no real
+    identity to key on in the first place. A model with tied weights
+    saved through this path may write the tied tensor twice under
+    DirectML. This is a real, narrower limitation than the CUDA/CPU
+    path has, but strictly better than the unpatched behavior (a hard
+    crash on every save), and safer than an unverified caching scheme.
+    """
+    original_untyped_storage = torch.Tensor.untyped_storage
+    original_storage = torch.Tensor.storage
+
+    def safe_untyped_storage(self):
+        if self.device.type == "privateuseone":
+            return self.detach().cpu().untyped_storage()
+        return original_untyped_storage(self)
+
+    def safe_storage(self):
+        if self.device.type == "privateuseone":
+            return self.detach().cpu().storage()
+        return original_storage(self)
+
+    torch.Tensor.untyped_storage = safe_untyped_storage
+    torch.Tensor.storage = safe_storage
 
 
 def _cpu_fallback_wrap(namespace, attr_name: str, sub_attr: Optional[str] = None) -> None:
