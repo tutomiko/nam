@@ -17,7 +17,22 @@ class CudaBackend(Backend):
     name = "cuda"
 
     def is_available(self) -> bool:
-        return torch.cuda.is_available()
+        """
+        Deliberately calls device.real_cuda_is_available() rather than
+        torch.cuda.is_available() directly. device.patch_cuda_is_available()
+        replaces the latter process-wide so that external code (accelerate's
+        device resolution, etc.) sees a DirectML substitute as "cuda
+        available" - but nam's OWN resolution logic here must keep asking
+        for the true, unpatched answer, or Device.auto() would believe
+        real CUDA exists whenever DirectML is actually what's available,
+        try to build/move tensors onto a torch.device("cuda") that was
+        never really compiled in, and crash in torch.cuda._lazy_init
+        with "Torch not compiled with CUDA enabled". Imported lazily
+        (inside the method, not at module level) to avoid a circular
+        import between device.py and this module.
+        """
+        from ..device import real_cuda_is_available
+        return real_cuda_is_available()
 
     def resolve_device(self) -> "torch.device":
         return torch.device("cuda")
