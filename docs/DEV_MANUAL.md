@@ -21,8 +21,8 @@ AND A PIPELINE ORCHESTRATOR. DO NOT ROLL YOUR OWN THREADING.
 - Instead: push work through nam's OrchestrationPipeline /
   OrchestrationClient (see section 3). It already gives you: a shared
   process-wide thread pool, batching, backpressure, per-frame success/
-  failure signaling, and ordering guarantees — for free, and consistently
-  across every module in the project.
+  failure/retry signaling, and ordering guarantees — for free, and
+  consistently across every module in the project.
 - If you find yourself reaching for `threading.Lock`, `queue.Queue` +
   a worker loop, or a background daemon thread inside a module: STOP.
   That is very likely a pipeline you should be building with
@@ -247,6 +247,48 @@ add_layer(role, handler, contiguous=False, min_batch=1, max_batch=256,
                   no leak of the process, but they also never resolve
                   unless you tear things down).
 
+--- Retrying: task.retry(backoff, batch=None) ---
+For a transient failure (flaky upstream call, momentarily saturated
+resource) a handler can re-submit frames back into THIS SAME layer
+instead of forwarding them downstream or dropping them:
+
+    def call_flaky_backend(owner, task, batch):
+        try:
+            for f in batch:
+                f.result = flaky_backend.call(f.userdata)
+        except TransientError:
+            task.retry(500)   # re-run the whole batch again in 500ms
+            return
+        return batch
+
+    pipeline.add_layer(role="network", handler=call_flaky_backend)
+
+    backoff        milliseconds to wait before the retried frames are
+                   re-fed into this layer's own queue via push_batch()
+                   — same entrypoint upstream layers use, so backpressure/
+                   batching/contiguous ordering all apply to a retried
+                   frame exactly as they would to a fresh one.
+    batch          same shape as ready()/discard() (a list, a single
+                   frame, or omitted) but omitted means something
+                   different here: for ready()/discard() it means "the
+                   whole original batch"; for retry() it means "whatever
+                   in this batch hasn't already been ready()'d/discard()'d/
+                   retry()'d". Lets you retry() the failures and ready()
+                   the successes in the same handler call without
+                   double-submitting the successes.
+
+Follows the same first-call-settles / later-calls-stream-remaining-frames
+contract as ready()/discard(), including under asynchronous=True (call it
+later, from any thread, per-frame, as each outcome becomes known). Naming
+a frame that an earlier ready()/discard()/retry() call already claimed is
+a handler bug — it prints a warning and that frame is filtered out of the
+retry rather than being resubmitted twice.
+
+There's no built-in max-attempts or backoff-growth policy — track that
+yourself (e.g. a counter on the frame's userdata) and call
+task.discard()/abort() once you give up. See
+docs/feature_unified_concurrency.md for the full writeup.
+
 --- Feeding items and getting results back: OrchestrationClient ---
 This is the pattern for "one caller's use of one pipeline" — build a
 small subclass per distinct item type you feed through a pipeline:
@@ -437,6 +479,9 @@ DO:
     a bare top-level module.
   - Use OrchestrationPipeline/OrchestrationClient for any concurrent /
     batched / multi-stage processing.
+  - Use task.retry(backoff) for transient per-frame failures inside a
+    pipeline layer instead of failing the frame outright or hand-rolling
+    your own retry-with-sleep loop.
   - Use get_active_router().get_hostname(module_id) for any module-to-
     module call.
   - Write plain torch code (`.to("cuda")`, `.eval()`) and trust nam's
